@@ -3,6 +3,11 @@
 from .. import _ffi_api
 
 
+def MarkSingleWriterReductionStores():
+    """Mark write-only row statistics after layout inference for single-replica publication."""
+    return _ffi_api.MarkSingleWriterReductionStores()
+
+
 def AutoWarpSpecialization():
     """Derive a warp-specialization schedule with the scheduler named by
     the ``tl.enable_auto_warp_specialization`` pass config (currently

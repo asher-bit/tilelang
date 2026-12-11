@@ -40,6 +40,8 @@ static constexpr const char *kDisableWarpSpecialized =
     "tl.disable_warp_specialized";
 static constexpr const char *kEnableAutoWarpSpecialization =
     "tl.enable_auto_warp_specialization";
+static constexpr const char *kEnableSingleWriterReductionStores =
+    "tl.enable_single_writer_reduction_stores";
 static constexpr const char *kDisableTMALower = "tl.disable_tma_lower";
 static constexpr const char *kPtxasRegisterUsageLevel =
     "tl.ptxas_register_usage_level";

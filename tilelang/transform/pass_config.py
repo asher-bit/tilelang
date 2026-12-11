@@ -83,6 +83,12 @@ class PassConfigKey(str, Enum):
     TL_DISABLE_WARP_SPECIALIZED = "tl.disable_warp_specialized"
     """Disable warp specialization optimization. Default: False"""
 
+    TL_ENABLE_SINGLE_WRITER_REDUCTION_STORES = "tl.enable_single_writer_reduction_stores"
+    """Select one writer per row in CUDA epilogues following an FP32 or integer row sum.
+    Applies to straight-line loops that update fragments and publish write-only statistics
+    with more replicas per row than lanes in a warp. Default: False.
+    """
+
     TL_ENABLE_AUTO_SCHEDULE = "tl.enable_auto_schedule"
     """Enable Ascend auto scheduling. Default: True."""
 

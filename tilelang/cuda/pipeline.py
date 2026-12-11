@@ -150,6 +150,8 @@ def CUDAPassPipelineBodyPrologue(mod: IRModule, target: Target) -> IRModule:
     # materialize the first-class reducer ops. Loop layouts are frozen at
     # this point; the planner only reads them.
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)
+    if tilelang.transform.get_pass_context().config.get("tl.enable_single_writer_reduction_stores", False):
+        mod = tilelang.cuda.transform.MarkSingleWriterReductionStores()(mod)
     # Visualize the layout
     LayoutVisual(mod)
     # Lower high-level tile operations to low-level operations
