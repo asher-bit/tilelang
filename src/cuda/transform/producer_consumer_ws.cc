@@ -45,6 +45,7 @@
 #include "op/gemm_blockscaled.h"
 #include "op/operator.h"
 #include "op/utils.h"
+#include "transform/common/bind_utils.h"
 #include "transform/common/mbarrier.h"
 #include "ws_analysis.h"
 
@@ -1002,6 +1003,49 @@ public:
   }
 
 private:
+  // A producer can run ahead of the consumer. Track writes by data
+  // variable so views of the same storage are treated alike. Conservatively
+  // include buffers whose pointers escape to calls.
+  static VarSet CollectLoopWrites(const Stmt &body) {
+    VarSet writes;
+    PostOrderVisit(body, [&](const ObjectRef &node) {
+      if (const auto *store = node.as<BufferStoreNode>()) {
+        writes.insert(store->buffer->data);
+      } else if (const auto *call = node.as<CallNode>()) {
+        if (auto tile = ParseOperator(GetRef<Call>(call)); tile.defined()) {
+          auto access = tile->GetAccessRegions();
+          for (const auto &write : access.writes)
+            writes.insert(write->buffer->data);
+        } else if (call->op.same_as(tl::access_ptr()) ||
+                   call->op.same_as(builtin::address_of())) {
+          if (const auto *load = call->args[0].as<BufferLoadNode>())
+            writes.insert(load->buffer->data);
+        }
+        for (const auto &arg : call->args) {
+          if (const auto *var = arg.as<VarNode>();
+              var && var->dtype.is_handle())
+            writes.insert(GetRef<Var>(var));
+        }
+      }
+    });
+    return writes;
+  }
+
+  static bool CanReplayGuardedBind(const Stmt &stmt, const VarSet &writes) {
+    Array<BufferRegion> reads;
+    BufferSet written_buffers;
+    bool global_only = true;
+    PostOrderVisit(stmt.as<BindNode>()->value, [&](const ObjectRef &node) {
+      if (const auto *load = node.as<BufferLoadNode>()) {
+        global_only &= IsGlobalBuffer(load->buffer);
+        reads.push_back(BufferRegion::FullRegion(load->buffer));
+        if (writes.count(load->buffer->data))
+          written_buffers.insert(load->buffer);
+      }
+    });
+    return global_only && IsReplayableScalarBind(stmt, reads, written_buffers);
+  }
+
   // --- Track threadIdx.x binding ---
   Stmt VisitStmt_(const AttrStmtNode *op) final {
     if (op->attr_key == tirx::attr::thread_extent) {
@@ -1083,36 +1127,11 @@ private:
     }
     // Unwrap a single IfThenElse wrapper (no else branch) so that
     // TMA producers inside conditional loop bodies can be classified.
-    // Keep leading BindNodes inside the conditional separate so they stay
-    // dominated by the original guard after rebuilding WS branches.
     Optional<PrimExpr> loop_body_condition;
-    std::vector<std::pair<Var, PrimExpr>> inner_leading_bindings;
     if (const auto *if_stmt = loop_body.as<IfThenElseNode>()) {
       if (!if_stmt->else_case.defined()) {
-        // Peel leading BindNodes from inside the conditional body. These
-        // bindings must remain inside the guarded region.
-        Stmt inner = if_stmt->then_case;
-        if (const auto *seq = inner.as<SeqStmtNode>()) {
-          size_t start = 0;
-          while (start < seq->seq.size()) {
-            if (const auto *bind = seq->seq[start].as<BindNode>()) {
-              inner_leading_bindings.emplace_back(bind->var, bind->value);
-              ++start;
-            } else {
-              break;
-            }
-          }
-          if (start > 0) {
-            if (start + 1 == seq->seq.size()) {
-              inner = seq->seq[start];
-            } else {
-              Array<Stmt> remaining(seq->seq.begin() + start, seq->seq.end());
-              inner = SeqStmt(remaining);
-            }
-          }
-        }
         loop_body_condition = if_stmt->condition;
-        loop_body = inner;
+        loop_body = if_stmt->then_case;
       }
     }
     FlattenSeqStmt(loop_body, &flat_stmts);
@@ -1136,8 +1155,8 @@ private:
 
     // --- Build the WS transformation ---
     return BuildWSBlock(op, orig_block, pipeline_loop, num_stages, flat_stmts,
-                        kinds, outer_leading_bindings, inner_leading_bindings,
-                        loop_body_condition, pipeline_under_outer_for);
+                        kinds, outer_leading_bindings, loop_body_condition,
+                        pipeline_under_outer_for);
   }
 
   Stmt BuildWSBlock(
@@ -1145,7 +1164,6 @@ private:
       const For &pipeline_loop, int num_stages, const Array<Stmt> &flat_stmts,
       const std::vector<TileStmtKind> &kinds,
       const std::vector<std::pair<Var, PrimExpr>> &outer_leading_bindings,
-      const std::vector<std::pair<Var, PrimExpr>> &inner_leading_bindings,
       Optional<PrimExpr> loop_body_condition = Optional<PrimExpr>(),
       bool pipeline_under_outer_for = false) {
     Var loop_var = pipeline_loop->loop_var;
@@ -1352,6 +1370,33 @@ private:
             flat_stmts[i], buffer_data_to_buffer_));
       }
     }
+    // A consumer-side store can interrupt a chain of scalar definitions
+    // used by a guarded copy. Follow those dependencies backwards, keeping
+    // shared definitions at their original consumer position.
+    std::vector<std::pair<Var, PrimExpr>> guarded_bindings;
+    if (loop_body_condition.defined()) {
+      const VarSet writes = CollectLoopWrites(pipeline_loop->body);
+      LocalLiveSet consumer_live;
+      for (size_t i = consumer_compute_stmts.size(); i-- > 0;) {
+        const Stmt &stmt = consumer_compute_stmts[i];
+        const auto &summary = consumer_compute_summaries[i];
+        const auto *bind = stmt.as<BindNode>();
+        if (bind && producer_body_live.vars.count(bind->var)) {
+          if (!CanReplayGuardedBind(stmt, writes))
+            return StmtExprMutator::VisitStmt_(orig_realize);
+          guarded_bindings.emplace_back(bind->var, bind->value);
+          producer_body_live.vars.erase(bind->var);
+          producer_body_live.AddUses(summary);
+          if (!consumer_live.vars.count(bind->var)) {
+            moved_compute_stmts[i] = true;
+            continue;
+          }
+        }
+        consumer_live.AddUses(summary);
+      }
+      std::reverse(guarded_bindings.begin(), guarded_bindings.end());
+    }
+
     int compute_cursor = 0;
     for (int ti = 0; ti < num_producer_groups; ++ti) {
       int wait_pos = wait_insert_pos[ti];
@@ -1452,7 +1497,7 @@ private:
     // --- Compute arrive_counts (after producer_extent is finalized) ---
     bool has_async_producer = has_simt_producer || has_cp_async_producer;
     bool has_producer_prefix =
-        !outer_leading_bindings.empty() || !inner_leading_bindings.empty();
+        !outer_leading_bindings.empty() || !guarded_bindings.empty();
     for (const auto &prefix : producer_loop_prefix_stmts)
       has_producer_prefix |= !prefix.empty();
     bool producer_is_single_warp = !has_async_producer &&
@@ -1688,9 +1733,8 @@ private:
     };
 
     Stmt producer_body =
-        prepend_bindings(SeqStmt(producer_stmts), inner_leading_bindings);
-    Stmt consumer_body =
-        prepend_bindings(SeqStmt(consumer_stmts), inner_leading_bindings);
+        prepend_bindings(SeqStmt(producer_stmts), guarded_bindings);
+    Stmt consumer_body = SeqStmt(consumer_stmts);
 
     // Wrap in original condition if the loop body was guarded.
     if (loop_body_condition.defined()) {

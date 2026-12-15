@@ -2,6 +2,8 @@
 
 import re
 
+import pytest
+
 import tilelang
 import tilelang.language as T
 import tilelang.testing
@@ -403,6 +405,61 @@ def _compile_grouped_gemm_ws(batch_sizes=(63, 77), K=128, N=128, block_M=64, blo
     func = grouped_gemm_padded_pipelined(batch_sizes, K, N, block_M, block_N, block_K)
     kernel = _compile_tvm_ffi(func, pass_configs, out_idx=[2])
     return kernel, batch_sizes
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("case", ["flag", "chain", "shared", "local", "written"])
+def test_tiled_ws_guarded_page_index(case):
+    """A local store before a page lookup must not leave the TMA index unbound."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            count = T.alloc_var(T.int32)
+            count = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    if case == "flag":
+                        count = 1
+                    else:
+                        count += 1
+                    if case == "written":
+                        table[idx] = 0
+                    if case == "chain":
+                        first = table[idx]
+                        page = table[first]
+                    elif case == "local":
+                        page = table[count]
+                    else:
+                        page = table[idx]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+                    if case == "shared":
+                        count = page
+            if T.get_thread_binding() == 0:
+                seen[0] = count
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    mod = tvm.tirx.transform.BindTarget(target)(tvm.IRModule.from_expr(main))
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
+    func = tvm.tirx.transform.ConvertSSA()(mod)["main"]
+    bound = [*func.params, *(buf.data for buf in func.buffer_map.values())]
+    assert not tvm.tirx.analysis.undefined_vars(func.body, bound)
+    script = func.script()
+    if case in ("local", "written"):
+        assert "T.tma_copy" not in script
+    else:
+        assert "T.tma_copy" in script
+        assert script.count("table[") == (1 if case == "flag" else 2)
 
 
 @tilelang.testing.requires_cuda
