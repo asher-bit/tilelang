@@ -6,7 +6,9 @@
 #include "backend/common/codegen/codegen_utils.h"
 #include "support/check.h"
 #include <tvm/arith/analyzer.h>
+#include <tvm/arith/pattern.h>
 #include <tvm/ir/cast.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/s_tir/stmt.h>
 #include <tvm/tirx/analysis.h>
@@ -14,6 +16,7 @@
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -26,6 +29,7 @@
 #include "cuda/codegen/ptx.h"
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"
+#include "op/utils.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -791,6 +795,61 @@ void CodeGenTileLangCUDA::EmitPreamble_(std::ostream &os) const {
   os << "\n";
 }
 
+namespace {
+
+// Only version small, straight-line copies. In particular, never duplicate
+// synchronization, allocations or nested loops, or re-vectorize a ramp.
+std::vector<const VarNode *>
+SerialCopyInputs(const ForNode *loop,
+                 const std::unordered_set<const VarNode *> &params) {
+  // Bound both the extra code size and the cost of the pointer check.
+  const int64_t *extent = as_const_int(loop->extent);
+  if (params.empty() || loop->kind != ForKind::kSerial || !extent ||
+      *extent < 4 || *extent > 128 || !is_zero(loop->min) ||
+      (loop->step && !is_one(*loop->step))) {
+    return {};
+  }
+
+  std::vector<const VarNode *> inputs;
+  auto collect = [&](const Stmt &stmt) {
+    const auto *store = stmt.as<BufferStoreNode>();
+    if (!store || (!tl::IsSharedBuffer(store->buffer) &&
+                   !tl::IsLocalBuffer(store->buffer))) {
+      return false;
+    }
+    const auto *load = store->value.as<BufferLoadNode>();
+    if (!load || !tl::IsGlobalBuffer(load->buffer) ||
+        !params.count(load->buffer->data.get()) || !load->dtype.is_scalar() ||
+        load->indices.size() != 1 ||
+        (load->dtype.bits() != 16 && load->dtype.bits() != 32)) {
+      return false;
+    }
+    // Base alignment alone cannot help a strided or odd-offset row.
+    auto linear =
+        arith::DetectLinearEquation(load->indices[0], {loop->loop_var});
+    if (linear.size() != 2 || !is_one(linear[0]) ||
+        !IsProvablyDivisible(linear[1], 8 / load->dtype.bytes())) {
+      return false;
+    }
+    const VarNode *data = load->buffer->data.get();
+    if (std::find(inputs.begin(), inputs.end(), data) == inputs.end()) {
+      inputs.push_back(data);
+    }
+    return true;
+  };
+  if (const auto *seq = loop->body.as<SeqStmtNode>()) {
+    if (seq->seq.size() > 4 ||
+        !std::all_of(seq->seq.begin(), seq->seq.end(), collect)) {
+      return {};
+    }
+  } else if (!collect(loop->body)) {
+    return {};
+  }
+  return inputs;
+}
+
+} // namespace
+
 void CodeGenTileLangCUDA::VisitStmt_(const tirx::ForNode *op) {
   if (op->kind == tirx::ForKind::kUnrolled) {
     PrintIndent();
@@ -818,7 +877,46 @@ void CodeGenTileLangCUDA::VisitStmt_(const tirx::ForNode *op) {
     loop_node->step = analyzer.Simplify(loop_node->step.value());
   }
   loop_node->body = body;
+  auto inputs = SerialCopyInputs(loop_node, serial_load_params_);
+  if (inputs.empty() ||
+      std::any_of(inputs.begin(), inputs.end(),
+                  [this](const VarNode *v) { return IsVolatile(v); })) {
+    CodeGenC::VisitStmt_(loop.get());
+    return;
+  }
+
+  // CUDA 12.8 emits two scalar paths for these loops. Keep the original
+  // copy for older toolchains, including when compiling exported source.
+  stream << "#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13\n";
+  // An offset view can have weaker alignment than Buffer.data_alignment.
+  // Guard the actual kernel arguments, which are uniform across the CTA.
+  PrintIndent();
+  stream << "if (((";
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    stream << (i ? " | " : "") << "reinterpret_cast<uintptr_t>("
+           << GetVarID(inputs[i]) << ")";
+  }
+  stream << ") & 15u) == 0) {\n";
+  int fast_scope = BeginScope();
+  for (const VarNode *input : inputs) {
+    std::string id = GetVarID(input);
+    PrintIndent();
+    stream << id << " = static_cast<decltype(" << id
+           << ")>(__builtin_assume_aligned(" << id << ", 16));\n";
+  }
   CodeGenC::VisitStmt_(loop.get());
+  EndScope(fast_scope);
+  PrintIndent();
+  stream << "} else\n#endif\n";
+  PrintIndent();
+  stream << "{\n";
+  int fallback_scope = BeginScope();
+  // The loop variable is the only binding in a flat copy loop.
+  var_idmap_.erase(loop_node->loop_var.get());
+  CodeGenC::VisitStmt_(loop.get());
+  EndScope(fallback_scope);
+  PrintIndent();
+  stream << "}\n";
 }
 
 void CodeGenTileLangCUDA::BindThreadIndex(const IterVar &iv) {
@@ -6686,6 +6784,12 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
     }
   }
 
+  serial_load_params_.clear();
+  auto ctx = tvm::transform::PassContext::Current();
+  bool guard_loads =
+      ctx->GetConfig<Bool>(tl::kEnableGuardedSerialLoads, Bool(true)).value() &&
+      !ctx->GetConfig<Bool>("tirx.disable_vectorize", Bool(false)).value();
+
   this->PrintFuncPrefix(stream);
   CodeGenC::PrintType(f->ret_type, stream);
   this->PrintExtraAttrs(f);
@@ -6727,6 +6831,9 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
       }
 
       if (!has_cuda_pdl_sync && no_alias && !non_restrict.count(v.get())) {
+        if (guard_loads && ro_param_indices.count(static_cast<int>(i))) {
+          serial_load_params_.insert(v.get());
+        }
         PrintRestrict(v, stream);
       }
     } else {

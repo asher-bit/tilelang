@@ -115,6 +115,9 @@ private:
   friend void PrintConst(const FloatImmNode *op, std::ostream &os,
                          CodeGenTileLangCUDA *p);
 
+  // Read-only kernel pointers eligible for uniform alignment checks.
+  std::unordered_set<const VarNode *> serial_load_params_;
+
   // Global curand state
   std::string curand_random_generator_state;
   std::string curand_random_generator_state_type;

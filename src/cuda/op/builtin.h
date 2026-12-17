@@ -43,6 +43,8 @@ static constexpr const char *kEnableAutoWarpSpecialization =
 static constexpr const char *kDisableTMALower = "tl.disable_tma_lower";
 static constexpr const char *kPtxasRegisterUsageLevel =
     "tl.ptxas_register_usage_level";
+static constexpr const char *kEnableGuardedSerialLoads =
+    "tl.enable_guarded_serial_loads";
 static constexpr const char *kDisableVectorize256 = "tl.disable_vectorize_256";
 static constexpr const char *kEnableFP32x2Reduction =
     "tl.enable_fp32x2_reduction";

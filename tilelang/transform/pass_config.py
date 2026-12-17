@@ -184,6 +184,13 @@ class PassConfigKey(str, Enum):
     TL_DISABLE_SAFE_MEMORY_ACCESS = "tl.disable_safe_memory_legalize"
     """Disable safe memory access optimization. Default: False"""
 
+    TL_ENABLE_GUARDED_SERIAL_LOADS = "tl.enable_guarded_serial_loads"
+    """Allow CUDA 13+ to specialize short serial copies from read-only inputs
+    into shared or local memory. A runtime check guards 16-byte pointer
+    alignment hints. Offset views retain the original scalar loop when
+    the check fails. The CUDA compiler chooses the final load width.
+    Default: True. Disabled by ``tirx.disable_vectorize``."""
+
     TL_DISABLE_VECTORIZE_256 = "tl.disable_vectorize_256"
     """Disable usage of LDG/STG 256. Default: False"""
 
